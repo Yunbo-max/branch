@@ -104,3 +104,41 @@ python -m qwen35_predictive.cli evaluate --case c04_state --checkpoint runs/c04_
 必须首先证明 C03>C00、C04>C03 的真实 held-out 结果，进一步和等额参数/相同 Teacher FLOPs 的 C03 + 非状态辅助预测器比较，才谈新的 Block-Predictive State Jump。
 
 **状态：真实 GPU 尚未执行；CI CPU mock tests 可用于代码契约，不等于模型验收。**
+
+## 七、2026-12-08 C05 PSF-MTP：预测的状态进入下一步草稿
+
+以下命令仅可在前述 pinned native Qwen3.5-4B 模型、AKR 权重和真实
+GPU `qualify` 通过后使用；CPU mock 不能代替真实 GDN cache replay。
+
+~~~bash
+python -m qwen35_predictive.cli train --case c05_anchor \
+  --prompts "$TRAIN" --out runs/c05_anchor_seed42 \
+  --horizon 4 --updates 32 --max-prompts 64 --seed 42
+python -m qwen35_predictive.cli train --case c05_forecast \
+  --prompts "$TRAIN" --out runs/c05_forecast_seed42 \
+  --horizon 4 --updates 32 --max-prompts 64 --seed 42
+
+python -m qwen35_predictive.cli evaluate --case c05_anchor \
+  --checkpoint runs/c05_anchor_seed42/adapter.pt --prompts "$EVAL" \
+  --out runs/e05_anchor --horizon 4 --max-prompts 64 --num-samples 4 --seed 43
+python -m qwen35_predictive.cli evaluate --case c05_forecast \
+  --checkpoint runs/c05_forecast_seed42/adapter.pt --prompts "$EVAL" \
+  --out runs/e05_forecast --horizon 4 --max-prompts 64 --num-samples 4 --seed 43
+~~~
+
+两个 C05 参数、监督、Teacher 调用量一致，唯一因子是预测 delta
+是否送入下一枚草稿 Token 的 logit readout。报告
+`mean_accepted_after_first`、`mean_teacher_to_student_kl`、
+`mean_tv`、`mean_state_jump_loss`、`mean_state_zero_delta_nmse`
+及 wall-clock、Teacher calls。每个新 run 必须使用独立输出路径。
+
+说明：每一条 teacher 状态轨迹仅对学生**已经采样的相同 token
+前缀**做临时 cached forward；不把未来监督注入实际 sample。
+这不是直接替代 Target 的 GDN recurrence 或 production cache。
+如 C05 没有超过同参数的 anchor 控制，就不投入 block-jump 扩展。
+
+独立的系统阶段尚未交付：持久已接受 MTP prefill cache、临时草稿
+cache copy-on-write、按接受数量 commit 与 rejection rollback、
+目标 KV/GDN cache 精确位置对齐与真实 tokens/s 测速。这是与
+LinearSpec 系统能力公平比较所必须的工程条件，不能通过这里的
+reference acceptance 假装已经完成。
