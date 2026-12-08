@@ -95,7 +95,30 @@ def qualify(backend, *, prompt: str, horizon: int, seed: int):
             raise RuntimeError("native C04 state-supervision backprop failed")
         grad_checks["state_head_output_grad_l1"] = float(grad_04.abs().sum())
         grad_checks["state_jump_loss"] = float(jump_loss)
-    del c03, c04, replay_03, replay_04
+        cached_target, cached_states = backend.teacher_trajectory(prefix, draft.ids)
+        logit_parity = (cached_target - target).abs().max()
+        state_parity = (cached_states[:, -1] - future_state).abs().max()
+        if float(logit_parity) > 0.25 or not torch.allclose(
+                cached_states[:, -1], future_state, atol=2e-2, rtol=5e-2):
+            raise RuntimeError("cached target trajectory diverges from full-prefix teacher")
+    with torch.enable_grad():
+        c05 = configure_case("c05_forecast", hidden=backend.hidden, rank=32).to(backend.device)
+        c05.train()
+        replay_05 = c05.replay(backend, boundary, gdn, gqa, draft.ids, start_state=state)
+        forecast_loss, _ = c05.state_loss(replay_05, state, cached_states)
+        (forward_kl(replay_05.logits, target[:, :horizon, :])
+         + c05.state_weight * forecast_loss).backward()
+        forecast_grad = c05.forecaster.predictor[-1].weight.grad
+        feedback_grad = c05.forecaster.feedback[-1].weight.grad
+        if forecast_grad is None or feedback_grad is None \
+                or not bool(torch.isfinite(forecast_grad).all()) \
+                or not bool(torch.isfinite(feedback_grad).all()) \
+                or float(forecast_grad.abs().sum()) <= 0 \
+                or float(feedback_grad.abs().sum()) <= 0:
+            raise RuntimeError("C05 forecast or feedback gradients missing")
+        grad_checks["c05_forecast_grad_l1"] = float(forecast_grad.abs().sum())
+        grad_checks["c05_feedback_grad_l1"] = float(feedback_grad.abs().sum())
+    del c03, c04, c05, replay_03, replay_04, replay_05
     return {"status": "software_qualification_only", "prompt_length": prefix.shape[1],
             "draft_horizon": horizon, "state_shape": list(state.shape),
             "first_position_max_logit_error": float(mse),
@@ -104,6 +127,8 @@ def qualify(backend, *, prompt: str, horizon: int, seed: int):
             "gdn_layer": 26, "gqa_layer": 27,
             "native_mtp_pretrained": True, "training_updates": 0,
             "gradient_qualification": grad_checks,
+            "cached_teacher_max_logit_error": float(logit_parity),
+            "cached_teacher_max_state_error": float(state_parity),
             "measured_tokens_per_second": None}
 
 
@@ -135,15 +160,20 @@ def train_case(backend, *, case: str, prompts: str, output: str, horizon: int,
     for step in range(updates):
         item = questions[step % len(questions)]
         prefix = backend.encode(item["prompt"])
-        need_state = (case == "c04_state")
+        need_state = case in {"c04_state", "c05_forecast", "c05_anchor"}
+        multi_step = case in {"c05_forecast", "c05_anchor"}
         with torch.no_grad():
             boundary, gdn, gqa, state = backend.boundary(prefix, collect_state=need_state)
             draft = model.sample(backend, boundary, gdn, gqa,
-                                 horizon=horizon, generator=_generator(backend.device,
+                                 horizon=horizon, start_state=state,
+                                 generator=_generator(backend.device,
                                      run_seed(seed, item["id"], step)))
-            target, end_state = backend.teacher(prefix, draft.ids,
-                                                collect_end_state=need_state)
-        replay = model.replay(backend, boundary, gdn, gqa, draft.ids)
+            if multi_step:
+                target, end_state = backend.teacher_trajectory(prefix, draft.ids)
+            else:
+                target, end_state = backend.teacher(prefix, draft.ids,
+                                                    collect_end_state=need_state)
+        replay = model.replay(backend, boundary, gdn, gqa, draft.ids, start_state=state)
         loss_kl = forward_kl(replay.logits, target[:, :horizon, :])
         state_loss = None
         diagnostics = {}
@@ -178,7 +208,9 @@ def train_case(backend, *, case: str, prompts: str, output: str, horizon: int,
                "peak_cuda_bytes": int(torch.cuda.max_memory_allocated(backend.device))
                                     if backend.device.type == "cuda" else None,
                "target": MODEL_ID, "native_mtp_frozen": True,
-               "no_speedup_claim": True}
+               "no_speedup_claim": True,
+               "state_forecast_feedback_in_drafting": case == "c05_forecast",
+               "teacher_cache_isolation": "private_reference_not_production_commit"}
     _write_json(root / "summary.json", summary)
     return summary
 
