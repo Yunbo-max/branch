@@ -11,8 +11,10 @@ from torch import nn
 from torch.nn import functional as F
 from .features import select_source
 from .heads import NativeReadoutAdapter, StateJumpHead
+from .state_forecast import StateForecastFeedback
 
-CASES = ("c00_native", "c01_gdn", "c02_gqa", "c03_fusion", "c04_state")
+CASES = ("c00_native", "c01_gdn", "c02_gqa", "c03_fusion", "c04_state",
+         "c05_forecast", "c05_anchor")
 
 
 @dataclass
@@ -21,6 +23,7 @@ class Draft:
     q_probs: torch.Tensor  # [1,K,V], detached and exact distribution used for sampling
     logits: torch.Tensor  # [1,K,V], can require adapter gradients on replay
     last_hidden: torch.Tensor  # [1,D], adapter-conditioned after consuming K-th token
+    state_forecasts: torch.Tensor | None = None  # causal predicted deltas after each proposal
 
 
 class PredictiveMTP(nn.Module):
@@ -36,6 +39,8 @@ class PredictiveMTP(nn.Module):
         self.state_weight = state_weight
         self.adapter = NativeReadoutAdapter(hidden=hidden, rank=rank) if case != "c00_native" else None
         self.state_head = StateJumpHead(hidden=hidden) if case == "c04_state" else None
+        self.forecaster = (StateForecastFeedback(hidden=hidden, active_delta=case == "c05_forecast")
+                           if case in {"c05_forecast", "c05_anchor"} else None)
 
     def feature(self, gdn: torch.Tensor, gqa: torch.Tensor) -> torch.Tensor:
         return select_source(self.case, gdn, gqa).detach()
@@ -85,22 +90,31 @@ class PredictiveMTP(nn.Module):
                     raise RuntimeError("native MTP cached step shape mismatch")
         return out[:, -1, :].detach(), new_past
 
-    def project(self, backend, native_hidden: torch.Tensor, feature: torch.Tensor):
+    def project(self, backend, native_hidden: torch.Tensor, feature: torch.Tensor,
+                *, forecast_correction: torch.Tensor | None = None):
         effective = native_hidden if self.adapter is None else self.adapter(native_hidden, feature)
+        if forecast_correction is not None:
+            if forecast_correction.shape != effective.shape:
+                raise ValueError("forecast feedback must match native hidden")
+            effective = effective.float() + forecast_correction
         logits = backend.base.lm_head(effective.to(backend.base.lm_head.weight.dtype))
         return logits.float(), effective
 
     def _steps(self, backend, boundary: torch.Tensor, feature: torch.Tensor,
-               length: int, *, ids: torch.Tensor | None, generator):
+               length: int, *, ids: torch.Tensor | None, generator,
+               start_state: torch.Tensor | None = None):
         if length < 1:
             raise ValueError("length must be positive")
         if boundary.shape != (1, backend.hidden) or feature.shape != boundary.shape:
             raise ValueError("boundary source is not aligned with the native model")
         if ids is not None and (ids.shape != (1, length) or ids.dtype != torch.long):
             raise ValueError("replay requires [1,K] int64 tokens")
+        if self.forecaster is not None and start_state is None:
+            raise ValueError("C05 requires real accepted-prefix GDN state")
         native = boundary.detach()
         cache = None
-        sampled, probs, predictions = [], [], []
+        sampled, probs, predictions, forecasts = [], [], [], []
+        forecast_correction = None
         first_effective = boundary
         for j in range(length):
             if j == 0:
@@ -108,7 +122,8 @@ class PredictiveMTP(nn.Module):
                 # This also makes C00 native identical to all C01..C04 for token 1.
                 current = backend.base.lm_head(boundary).float()
             else:
-                current, first_effective = self.project(backend, native, feature)
+                current, first_effective = self.project(
+                    backend, native, feature, forecast_correction=forecast_correction)
             predictions.append(current)
             q = F.softmax(current.detach().float(), dim=-1)
             probs.append(q)
@@ -118,29 +133,39 @@ class PredictiveMTP(nn.Module):
                 tok = ids[:, j]
             sampled.append(tok)
             native, cache = self._next_native_mtp(backend, native, tok, cache, j)
+            if self.forecaster is not None:
+                delta, forecast_correction = self.forecaster(
+                    native, start_state, step=j + 1)
+                forecasts.append(delta)
         # Native hidden after consuming the complete K-token draft. This is
         # causally available before the target verifies the block.
         last_effective = native if self.adapter is None else self.adapter(native, feature)
         return Draft(ids=torch.stack(sampled, 1),
                      q_probs=torch.stack(probs, 1).detach(),
                      logits=torch.stack(predictions, 1),
-                     last_hidden=last_effective)
+                     last_hidden=last_effective,
+                     state_forecasts=torch.stack(forecasts, 1) if forecasts else None)
 
     @torch.no_grad()
     def sample(self, backend, boundary: torch.Tensor, gdn: torch.Tensor,
-               gqa: torch.Tensor, *, horizon: int, generator=None):
+               gqa: torch.Tensor, *, horizon: int, generator=None,
+               start_state: torch.Tensor | None = None):
         return self._steps(backend, boundary, self.feature(gdn, gqa), horizon,
-                           ids=None, generator=generator)
+                           ids=None, generator=generator, start_state=start_state)
 
     def replay(self, backend, boundary: torch.Tensor, gdn: torch.Tensor,
-               gqa: torch.Tensor, draft_ids: torch.Tensor):
+               gqa: torch.Tensor, draft_ids: torch.Tensor,
+               *, start_state: torch.Tensor | None = None):
         return self._steps(backend, boundary, self.feature(gdn, gqa),
-                           draft_ids.shape[1], ids=draft_ids, generator=None)
+                           draft_ids.shape[1], ids=draft_ids, generator=None,
+                           start_state=start_state)
 
-    def state_loss(self, draft: Draft, start_state: torch.Tensor, end_state: torch.Tensor):
-        if self.state_head is None:
-            raise RuntimeError("only C04 has a true GDN state supervision head")
-        return self.state_head.loss(draft.last_hidden, start_state, end_state)
+    def state_loss(self, draft: Draft, start_state: torch.Tensor, future_state: torch.Tensor):
+        if self.state_head is not None:
+            return self.state_head.loss(draft.last_hidden, start_state, future_state)
+        if self.forecaster is not None and draft.state_forecasts is not None:
+            return self.forecaster.loss(draft.state_forecasts, start_state, future_state)
+        raise RuntimeError("state loss requires C04 final state or C05 true state trajectory")
 
     def trainable_parameters(self):
         return (p for p in self.parameters() if p.requires_grad)
