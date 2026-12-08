@@ -108,3 +108,34 @@ class PinnedQwenBackend:
             raise RuntimeError("target distribution positions are misaligned")
         end_state = native_gdn_matrix(output.past_key_values) if collect_end_state else None
         return p, end_state
+
+    @torch.no_grad()
+    def teacher_trajectory(self, prefix: torch.Tensor, draft_ids: torch.Tensor):
+        """Cached frozen-target replay for every hypothetical student draft prefix.
+
+        Returns p_1...p_K plus p_bonus and true GDN states after j=1...K.
+        Uses a private temporary cache. Must pass qualification against the
+        independent full-prefix teacher before use; never commit this cache.
+        """
+        if prefix.ndim != 2 or draft_ids.ndim != 2 or prefix.shape[0] != 1 \
+                or draft_ids.shape[0] != 1 or draft_ids.shape[1] < 1:
+            raise ValueError("expected prefix [1,P] and draft [1,K]")
+        if prefix.shape[1] + draft_ids.shape[1] > self.native.max_context_length:
+            raise ValueError("draft exceeds fixed target context budget")
+        result = self.base.model(input_ids=prefix, use_cache=True)
+        cache = result.past_key_values
+        if cache is None:
+            raise RuntimeError("target cache unavailable at accepted-prefix boundary")
+        logits = [self.base.lm_head(result.last_hidden_state[:, -1:, :]).float().detach()]
+        states = []
+        for j in range(draft_ids.shape[1]):
+            result = self.base.model(
+                input_ids=draft_ids[:, j:j+1],
+                past_key_values=cache, use_cache=True,
+            )
+            cache = result.past_key_values
+            if cache is None:
+                raise RuntimeError("incremental GDN/GQA target cache missing")
+            states.append(native_gdn_matrix(cache))
+            logits.append(self.base.lm_head(result.last_hidden_state[:, -1:, :]).float().detach())
+        return torch.cat(logits, dim=1), torch.stack(states, dim=1)
