@@ -1,7 +1,7 @@
 name: qwen35-predictive-cpu
 on:
   push:
-    branches: ['research/predictive-state-opd-gdn-20261114']
+    branches: ['research/predictive-state-opd-gdn-20261114', 'research/psf-mtp-c05-20261208']
     paths:
       - 'new/predictive_state/**'
       - '.github/workflows/qwen35-predictive-cpu.yml'
