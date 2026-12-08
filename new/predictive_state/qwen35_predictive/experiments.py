@@ -94,7 +94,7 @@ def qualify(backend, *, prompt: str, horizon: int, seed: int):
         if grad_04 is None or not bool(torch.isfinite(grad_04).all()) or float(grad_04.abs().sum()) <= 0:
             raise RuntimeError("native C04 state-supervision backprop failed")
         grad_checks["state_head_output_grad_l1"] = float(grad_04.abs().sum())
-        grad_checks["state_jump_loss"] = float(jump_loss)
+        grad_checks["state_jump_loss"] = float(jump_loss.detach())
         cached_target, cached_states = backend.teacher_trajectory(prefix, draft.ids)
         logit_parity = (cached_target - target).abs().max()
         state_parity = (cached_states[:, -1] - future_state).abs().max()
