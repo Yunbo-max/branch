@@ -72,6 +72,13 @@ class FakeBackend:
         assert logits.shape == (1, draft_ids.shape[1]+1, 19)
         return logits, self._state(full) if collect_end_state else None
 
+    @torch.no_grad()
+    def teacher_trajectory(self, prefix, draft_ids):
+        target, _ = self.teacher(prefix, draft_ids)
+        states = [self._state(torch.cat((prefix, draft_ids[:, :j]), dim=1))
+                  for j in range(1, draft_ids.shape[1] + 1)]
+        return target, torch.stack(states, dim=1)
+
 
 def test_c00_c04_sample_replay_full_vocab_and_no_future_leak():
     native = FakeBackend()
@@ -126,7 +133,8 @@ def test_actual_matrix_sketch_and_future_head_grad():
         native_gdn_matrix(SimpleNamespace(layers=[]))
 
 
-@pytest.mark.parametrize("case", ("c01_gdn", "c02_gqa", "c03_fusion", "c04_state"))
+@pytest.mark.parametrize("case", ("c01_gdn", "c02_gqa", "c03_fusion", "c04_state",
+                                   "c05_forecast", "c05_anchor"))
 def test_mock_train_then_evaluate_and_checkpoint(tmp_path, case):
     native = FakeBackend()
     prompts = tmp_path / "prompts.jsonl"
@@ -166,3 +174,63 @@ def test_c00_evaluation_without_train(tmp_path):
                    output=str(tmp_path / "not_allowed"), horizon=2, updates=1,
                    seed=11, learning_rate=1e-3, rank=4, state_weight=0.1,
                    max_prompts=1)
+
+
+def test_c05_true_state_forecast_is_used_only_after_a_proposal():
+    native = FakeBackend()
+    prefix = native.encode("causal state forecasting")
+    hidden, gdn, gqa, start = native.boundary(prefix, collect_state=True)
+    forecast = PredictiveMTP(case="c05_forecast", hidden=8, rank=4)
+    anchor = PredictiveMTP(case="c05_anchor", hidden=8, rank=4)
+    anchor.load_state_dict(forecast.state_dict())
+    with torch.no_grad():
+        for m in (forecast, anchor):
+            m.forecaster.predictor[-1].bias.fill_(0.5)
+            m.forecaster.feedback[-1].weight[:, -256:].fill_(0.01)
+    ids = torch.tensor([[2, 4, 1]])
+    with pytest.raises(ValueError, match="accepted-prefix"):
+        forecast.replay(native, hidden, gdn, gqa, ids)
+    a = forecast.replay(native, hidden, gdn, gqa, ids, start_state=start)
+    b = anchor.replay(native, hidden, gdn, gqa, ids, start_state=start)
+    torch.testing.assert_close(a.logits[:, 0], b.logits[:, 0], rtol=0, atol=0)
+    assert not torch.allclose(a.logits[:, 1], b.logits[:, 1])
+    assert a.state_forecasts.shape == (1, 3, 256)
+    # Future token IDs must not modify an earlier forecast or next proposal.
+    changed = forecast.replay(native, hidden, gdn, gqa, torch.tensor([[2, 11, 12]]),
+                              start_state=start)
+    torch.testing.assert_close(a.state_forecasts[:, 0], changed.state_forecasts[:, 0], rtol=0, atol=0)
+    torch.testing.assert_close(a.logits[:, 1], changed.logits[:, 1], rtol=0, atol=0)
+
+
+def test_c05_multihorizon_state_targets_and_training_gradients():
+    native = FakeBackend()
+    prefix = native.encode("teacher trajectory")
+    h, g, a, start = native.boundary(prefix, collect_state=True)
+    ids = torch.tensor([[4, 7, 9]])
+    target, trajectory = native.teacher_trajectory(prefix, ids)
+    _, end = native.teacher(prefix, ids, collect_end_state=True)
+    assert trajectory.shape == (1, 3, 32, 128, 128)
+    torch.testing.assert_close(trajectory[:, -1], end)
+    _, altered = native.teacher_trajectory(prefix, torch.tensor([[4, 1, 2]]))
+    torch.testing.assert_close(trajectory[:, 0], altered[:, 0], rtol=0, atol=0)
+    model = PredictiveMTP(case="c05_forecast", hidden=8, rank=4)
+    replay = model.replay(native, h, g, a, ids, start_state=start)
+    loss, stats = model.state_loss(replay, start, trajectory)
+    assert torch.isfinite(loss) and stats["state_zero_delta_nmse"] >= 0
+    (loss + (replay.logits[:, 1:] ** 2).mean()).backward()
+    assert model.forecaster.predictor[-1].weight.grad.abs().sum() > 0
+    assert model.forecaster.feedback[-1].weight.grad.abs().sum() > 0
+    assert target.shape == (1, 4, 19)
+
+
+def test_c05_qualify_and_equal_parameters_and_checkpoint(tmp_path):
+    from qwen35_predictive.experiments import qualify
+    native = FakeBackend()
+    result = qualify(native, prompt="Math problem", horizon=3, seed=7)
+    assert result["gradient_qualification"]["c05_forecast_grad_l1"] > 0
+    assert result["gradient_qualification"]["c05_feedback_grad_l1"] > 0
+    assert result["cached_teacher_max_state_error"] == 0
+    forecast = PredictiveMTP(case="c05_forecast", hidden=8, rank=4)
+    anchor = PredictiveMTP(case="c05_anchor", hidden=8, rank=4)
+    assert sum(p.numel() for p in forecast.trainable_parameters()) == sum(
+        p.numel() for p in anchor.trainable_parameters())
