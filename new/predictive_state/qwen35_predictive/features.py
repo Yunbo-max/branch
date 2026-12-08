@@ -102,7 +102,7 @@ def select_source(case: str, gdn: torch.Tensor, gqa: torch.Tensor) -> torch.Tens
         return F.layer_norm(gdn.float(), (gdn.shape[-1],))
     if case == "c02_gqa":
         return F.layer_norm(gqa.float(), (gqa.shape[-1],))
-    if case in {"c03_fusion", "c04_state"}:
+    if case in {"c03_fusion", "c04_state", "c05_forecast", "c05_anchor"}:
         x = F.layer_norm(gdn.float(), (gdn.shape[-1],))
         y = F.layer_norm(gqa.float(), (gqa.shape[-1],))
         return (x + y) * 0.5
