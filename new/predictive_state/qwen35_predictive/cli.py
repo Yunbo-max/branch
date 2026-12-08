@@ -39,9 +39,12 @@ def main(argv=None):
                 "c02_gqa": "native MTP + original GQA mixer readout",
                 "c03_fusion": "native MTP + mean-normalized GDN/GQA readouts",
                 "c04_state": "C03 + TRUE GDN recurrent matrix future-sketch auxiliary",
+                "c05_anchor": "same-size state predictor; feedback sees verified-prefix sketch only",
+                "c05_forecast": "multi-horizon GDN state forecast fed into NEXT MTP draft",
             },
             "horizon": args.horizon,
-            "qualification": "required on actual CUDA host; no results yet",
+            "qualification": "real CUDA cached-teacher parity and C05 gradient validation required",
+            "deployment": "reference-only: no accepted-cache commit, state replacement or speedup claim",
         }, indent=2))
         return
     if not args.akr_root or not args.model_dir or not args.out:
