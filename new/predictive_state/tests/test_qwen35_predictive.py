@@ -234,3 +234,23 @@ def test_c05_qualify_and_equal_parameters_and_checkpoint(tmp_path):
     anchor = PredictiveMTP(case="c05_anchor", hidden=8, rank=4)
     assert sum(p.numel() for p in forecast.trainable_parameters()) == sum(
         p.numel() for p in anchor.trainable_parameters())
+
+
+def test_c05_sample_replay_uses_exact_proposal_probabilities():
+    native = FakeBackend()
+    prefix = native.encode("state-conditional draft")
+    hidden, gdn, gqa, state = native.boundary(prefix, collect_state=True)
+    model = PredictiveMTP(case="c05_forecast", hidden=8, rank=4).eval()
+    with torch.no_grad():
+        model.forecaster.predictor[-1].bias.fill_(0.25)
+        model.forecaster.feedback[-1].weight[:, -256:].normal_(0.0, 0.01)
+    sampled = model.sample(native, hidden, gdn, gqa, horizon=4,
+                           generator=torch.Generator().manual_seed(29),
+                           start_state=state)
+    replay = model.replay(native, hidden, gdn, gqa, sampled.ids,
+                          start_state=state)
+    torch.testing.assert_close(sampled.logits, replay.logits, rtol=0, atol=0)
+    torch.testing.assert_close(sampled.q_probs, replay.logits.softmax(-1),
+                               rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(sampled.state_forecasts, replay.state_forecasts,
+                               rtol=0, atol=0)
