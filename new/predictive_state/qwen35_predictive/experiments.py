@@ -245,18 +245,23 @@ def evaluate_case(backend, *, case: str, prompts: str, output: str, checkpoint: 
     started = time.perf_counter()
     for item in questions:
         prefix = backend.encode(item["prompt"])
-        need_state = case == "c04_state"
+        need_state = case in {"c04_state", "c05_forecast", "c05_anchor"}
+        multi_step = case in {"c05_forecast", "c05_anchor"}
         boundary, gdn, gqa, state = backend.boundary(prefix, collect_state=need_state)
         for j in range(samples):
             rng = _generator(backend.device, run_seed(seed, item["id"], j))
             draft = model.sample(backend, boundary, gdn, gqa, horizon=horizon,
-                                 generator=rng)
-            target, end_state = backend.teacher(prefix, draft.ids,
-                                                collect_end_state=need_state)
+                                 start_state=state, generator=rng)
+            if multi_step:
+                target, end_state = backend.teacher_trajectory(prefix, draft.ids)
+            else:
+                target, end_state = backend.teacher(prefix, draft.ids,
+                                                    collect_end_state=need_state)
             p = torch.softmax(target[0].float(), dim=-1)
             result = verify_block(draft.ids[0], draft.q_probs[0], p, generator=rng)
             diag = score_candidate(draft.logits, target[:, :horizon, :])
             row = {"prompt_id": item["id"], "sample": j, "accepted": result.accepted,
+                   "accepted_after_first": max(0, result.accepted - 1),
                    "emitted": len(result.emitted), "rejected_at": result.rejected_at,
                    **diag}
             if need_state:
@@ -271,11 +276,14 @@ def evaluate_case(backend, *, case: str, prompts: str, output: str, checkpoint: 
     result = {"status": "completed_reference_acceptance_not_speed_or_accuracy",
               "case": case, "num_prompts": len(questions), "samples": samples,
               "horizon": horizon, "mean_accepted": mean("accepted"),
+              "mean_accepted_after_first": mean("accepted_after_first"),
               "mean_emitted": mean("emitted"),
               "full_accept_fraction": sum(x["accepted"] == horizon for x in rows) / len(rows),
               "mean_teacher_to_student_kl": mean("teacher_to_student_kl"),
               "mean_tv": mean("mean_tv"), "mean_state_jump_loss": mean("state_jump_loss")
                    if need_state else None,
+              "mean_state_zero_delta_nmse": mean("state_zero_delta_nmse") if multi_step else None,
+              "state_forecast_feedback_in_drafting": case == "c05_forecast",
               "elapsed_reference_seconds": time.perf_counter() - started,
               "true_cache_aware_tokens_per_second": None, "target_task_accuracy": None}
     _write_json(root / "summary.json", result)
